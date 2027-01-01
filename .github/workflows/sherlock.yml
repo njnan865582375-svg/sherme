@@ -4,20 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       username:
-        description: '要查的用户名（多个用空格隔开）'
+        description: 'Target username (英文/数字ID)'
         required: true
         type: string
       timeout:
-        description: '单站超时秒数'
+        description: 'Timeout seconds'
         required: false
         default: '30'
         type: string
 
 jobs:
   sherlock:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    runs-on: ubuntu-22.04
+
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -34,21 +33,20 @@ jobs:
           TARGET: ${{ inputs.username }}
           TIMEOUT: ${{ inputs.timeout }}
         run: |
-          mkdir -p results
-          echo "Target: $TARGET" > results/summary.txt
-          sherlock $TARGET --print-found --timeout $TIMEOUT --folderoutput results | tee -a results/summary.txt || true
-          echo "" >> results/summary.txt
-          echo "--- FILES ---" >> results/summary.txt
-          ls -la results >> results/summary.txt
+          set -e
+          rm -f results.txt results.csv
+          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --output results.txt 2>&1 | tee run.log
+          echo "--- results.txt ---"
+          cat results.txt
           {
-            echo "## Sherlock 结果"
+            echo "## Sherlock Result: $TARGET"
             echo '```'
-            cat results/summary.txt
+            cat results.txt
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
 
-      - name: Upload Results
+      - name: Upload txt
         uses: actions/upload-artifact@v4
         with:
-          name: sherlock-results
-          path: results/
+          name: sherlock-${{ inputs.username }}-txt
+          path: results.txt
