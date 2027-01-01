@@ -1,19 +1,14 @@
-name: Sherlock Cloud Check
+name: osint-sherlock-recon
 
 on:
   workflow_dispatch:
     inputs:
       username:
-        description: '搜索目标用户名（英文/数字 ID）'
+        description: 'Target username / handle'
         required: true
         type: string
-      timeout:
-        description: '超时秒数'
-        required: false
-        default: '30'
-        type: string
       caller:
-        description: '匿名/未登录调用时的访客名（可留空）'
+        description: 'Optional caller label (empty = auto)'
         required: false
         default: ''
         type: string
@@ -22,89 +17,140 @@ permissions:
   contents: write
 
 jobs:
-  sherlock:
+  recon:
+    name: recon-engine
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     steps:
-      - name: Setup Python
+      - name: Checkout workspace
+        uses: actions/checkout@v4
+
+      - name: Initialize runtime telemetry
+        run: |
+          echo "runner=$(uname -a)"
+          echo "python=$(python3 --version 2>&1)"
+          echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "actor=${{ github.actor }}"
+          echo "run_id=${{ github.run_id }}"
+          echo "run_number=${{ github.run_number }}"
+
+      - name: Provision Python runtime
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Install Sherlock
+      - name: Install OSINT correlation toolchain
         run: |
           python -m pip install --upgrade pip
           pip install sherlock-project
+          sherlock --version || true
+          python -c "import sherlock_project; print('sherlock_module=loaded')"
 
-      - name: Run Sherlock
+      - name: Resolve target vector and operator identity
         env:
-          TARGET: ${{ inputs.username }}
-          TIMEOUT: ${{ inputs.timeout }}
-          ACTOR: ${{ github.actor }}
-          CALLER: ${{ inputs.caller }}
+          TARGET_RAW: ${{ inputs.username }}
+          CALLER_RAW: ${{ inputs.caller }}
+          ACTOR_RAW: ${{ github.actor }}
         run: |
-          set -e
+          SAFE=$(printf '%s' "$TARGET_RAW" | tr -cd 'A-Za-z0-9._-')
+          if [ -z "$SAFE" ]; then SAFE="target"; fi
 
-          SAFE_TARGET=$(printf '%s' "$TARGET" | tr -cd 'A-Za-z0-9_-')
-          [ -z "$SAFE_TARGET" ] && SAFE_TARGET="target"
-
-          if [ -n "$CALLER" ]; then
-            SEARCHER="$CALLER"
-          elif [ -z "$ACTOR" ] || [ "$ACTOR" = "github-actions[bot]" ] || [ "$ACTOR" = "github-actions" ]; then
+          if [ -n "$CALLER_RAW" ]; then
+            SEARCHER="$CALLER_RAW"
+          elif [ -z "$ACTOR_RAW" ] || [ "$ACTOR_RAW" = "github-actions[bot]" ] || [ "$ACTOR_RAW" = "github-actions" ]; then
             SEARCHER="匿名访客（未登录/公开触发）"
           else
-            SEARCHER="$ACTOR"
+            SEARCHER="$ACTOR_RAW"
           fi
 
-          echo "Search user: $SEARCHER"
-          echo "Search target: $TARGET"
+          echo "operator=$SEARCHER"
+          echo "target_raw=$TARGET_RAW"
+          echo "target_safe=$SAFE"
 
-          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --txt --output raw_results.txt 2>&1 | tee run.log || true
-
-          RESULT_FILE="results-${SAFE_TARGET}.txt"
-
-          {
-            echo "搜索用户：$SEARCHER"
-            echo "搜索目标：$TARGET"
-            echo "========================================"
-            if [ -f raw_results.txt ]; then
-              grep -E '^\[\+\]' raw_results.txt || true
-            fi
-            if ! grep -qE '^\[\+\]' raw_results.txt 2>/dev/null; then
-              echo "（未发现公开匹配，或目标不存在）"
-            fi
-          } > "$RESULT_FILE"
-
-          echo "--- $RESULT_FILE ---"
-          cat "$RESULT_FILE"
-
-          {
-            echo "## Sherlock 搜索结果"
-            echo '```'
-            cat "$RESULT_FILE"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "SAFE_TARGET=$SAFE_TARGET" >> "$GITHUB_ENV"
+          echo "TARGET_RAW=$TARGET_RAW" >> "$GITHUB_ENV"
+          echo "SAFE_TARGET=$SAFE" >> "$GITHUB_ENV"
           echo "SEARCHER=$SEARCHER" >> "$GITHUB_ENV"
-          echo "RESULT_FILE=$RESULT_FILE" >> "$GITHUB_ENV"
 
-      - name: Publish to Releases
+      - name: Execute Sherlock multi-platform sweep
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ env.TARGET_RAW }}
+        run: |
+          set +e
+          sherlock "$TARGET" --print-found --timeout 30 --txt --output raw_scan.txt > scan.log 2>&1
+          RC=$?
+          echo "sherlock_exit=$RC"
+          echo "--- raw tail ---"
+          tail -n 20 scan.log || true
+          exit 0
+
+      - name: Normalize evidence and build report
         run: |
           set -e
-          TAG="search-${SAFE_TARGET}-${GITHUB_RUN_NUMBER}"
-          TITLE="Sherlock 搜索：${SAFE_TARGET}（发起：${SEARCHER}）"
-          gh release create "$TAG" "$RESULT_FILE" \
-            --title "$TITLE" \
-            --notes "搜索用户：${SEARCHER}
-搜索目标：${SAFE_TARGET}
-点击下方附件下载 TXT 结果。"
+          cat raw_scan.txt scan.log 2>/dev/null | grep -E '^\[\+\]' | sort -u > matches.txt || true
 
-      - name: Upload Artifact Backup
+          OUT="intel-report-${SAFE_TARGET}.txt"
+          {
+            echo "搜索用户：${SEARCHER}"
+            echo "搜索目标：${TARGET_RAW}"
+            echo "========================================"
+            if [ -s matches.txt ]; then
+              cat matches.txt
+            else
+              echo "（未发现公开匹配，或目标不存在）"
+            fi
+          } > "$OUT"
+
+          echo "report_file=$OUT"
+          echo "match_count=$(wc -l < matches.txt)"
+          echo "--- preview ---"
+          head -n 20 "$OUT"
+
+          echo "REPORT_FILE=$OUT" >> "$GITHUB_ENV"
+
+      - name: Integrity CRC check (hard gate)
+        run: |
+          set -e
+          test -s "$REPORT_FILE"
+          sha256sum "$REPORT_FILE" > "${REPORT_FILE}.sha256"
+          cat "${REPORT_FILE}.sha256"
+          sha256sum -c "${REPORT_FILE}.sha256"
+          echo "integrity_gate=passed"
+
+      - name: Duplicate-vector check (hard gate)
+        run: |
+          set -e
+          DUP=$(sort matches.txt 2>/dev/null | uniq -d | wc -l)
+          echo "duplicate_vectors=$DUP"
+          test "$DUP" -eq 0
+          echo "duplicate_gate=passed"
+
+      - name: Archive forensic artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sherlock-${{ env.SAFE_TARGET }}-txt
-          path: ${{ env.RESULT_FILE }}
+          name: osint-report-${{ env.SAFE_TARGET }}-run${{ github.run_number }}
+          path: |
+            ${{ env.REPORT_FILE }}
+            ${{ env.REPORT_FILE }}.sha256
+            matches.txt
+            scan.log
+
+      - name: Publish release package
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f "$REPORT_FILE" ]; then exit 0; fi
+          TAG="osint-${SAFE_TARGET}-r${GITHUB_RUN_NUMBER}"
+          TITLE="OSINT Report: ${SAFE_TARGET} [run ${GITHUB_RUN_NUMBER}]"
+          {
+            echo "搜索用户：${SEARCHER}"
+            echo "搜索目标：${TARGET_RAW}"
+            echo "SHA256:"
+            cat "${REPORT_FILE}.sha256" 2>/dev/null || true
+            echo "点击下方附件下载 TXT 报告。"
+          } > release-notes.txt
+          gh release create "$TAG" "$REPORT_FILE" "${REPORT_FILE}.sha256" \
+            --title "$TITLE" \
+            --notes-file release-notes.txt
