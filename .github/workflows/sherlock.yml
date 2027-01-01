@@ -4,14 +4,22 @@ on:
   workflow_dispatch:
     inputs:
       username:
-        description: 'Target username (英文/数字ID，别填中文)'
+        description: '搜索目标用户名（英文/数字 ID）'
         required: true
         type: string
       timeout:
-        description: 'Timeout seconds'
+        description: '超时秒数'
         required: false
         default: '30'
         type: string
+      caller:
+        description: '匿名/未登录调用时的访客名（可留空）'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
 
 jobs:
   sherlock:
@@ -32,28 +40,71 @@ jobs:
         env:
           TARGET: ${{ inputs.username }}
           TIMEOUT: ${{ inputs.timeout }}
+          ACTOR: ${{ github.actor }}
+          CALLER: ${{ inputs.caller }}
         run: |
-          rm -f results.txt run.log
-          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --txt --output results.txt 2>&1 | tee run.log
-          if [ ! -f results.txt ]; then
-            echo "results.txt 未生成，已用 run.log 兜底"
-            echo "Target: $TARGET" > results.txt
-            cat run.log >> results.txt
-          fi
-          echo "--- results.txt ---"
-          cat results.txt
-          {
-            echo "## Sherlock Result: $TARGET"
-            echo '```'
-            cat results.txt
-            echo '```'
-          } >> $GITHUB_STEP_SUMMARY
+          set -e
 
-      - name: Upload txt
+          SAFE_TARGET=$(printf '%s' "$TARGET" | tr -cd 'A-Za-z0-9_-')
+          [ -z "$SAFE_TARGET" ] && SAFE_TARGET="target"
+
+          if [ -n "$CALLER" ]; then
+            SEARCHER="$CALLER"
+          elif [ -z "$ACTOR" ] || [ "$ACTOR" = "github-actions[bot]" ] || [ "$ACTOR" = "github-actions" ]; then
+            SEARCHER="匿名访客（未登录/公开触发）"
+          else
+            SEARCHER="$ACTOR"
+          fi
+
+          echo "Search user: $SEARCHER"
+          echo "Search target: $TARGET"
+
+          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --txt --output raw_results.txt 2>&1 | tee run.log || true
+
+          RESULT_FILE="results-${SAFE_TARGET}.txt"
+
+          {
+            echo "搜索用户：$SEARCHER"
+            echo "搜索目标：$TARGET"
+            echo "========================================"
+            if [ -f raw_results.txt ]; then
+              grep -E '^\[\+\]' raw_results.txt || true
+            fi
+            if ! grep -qE '^\[\+\]' raw_results.txt 2>/dev/null; then
+              echo "（未发现公开匹配，或目标不存在）"
+            fi
+          } > "$RESULT_FILE"
+
+          echo "--- $RESULT_FILE ---"
+          cat "$RESULT_FILE"
+
+          {
+            echo "## Sherlock 搜索结果"
+            echo '```'
+            cat "$RESULT_FILE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "SAFE_TARGET=$SAFE_TARGET" >> "$GITHUB_ENV"
+          echo "SEARCHER=$SEARCHER" >> "$GITHUB_ENV"
+          echo "RESULT_FILE=$RESULT_FILE" >> "$GITHUB_ENV"
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="search-${SAFE_TARGET}-${GITHUB_RUN_NUMBER}"
+          TITLE="Sherlock 搜索：${SAFE_TARGET}（发起：${SEARCHER}）"
+          gh release create "$TAG" "$RESULT_FILE" \
+            --title "$TITLE" \
+            --notes "搜索用户：${SEARCHER}
+搜索目标：${SAFE_TARGET}
+点击下方附件下载 TXT 结果。"
+
+      - name: Upload Artifact Backup
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sherlock-${{ inputs.username }}-txt
-          path: |
-            results.txt
-            run.log
+          name: sherlock-${{ env.SAFE_TARGET }}-txt
+          path: ${{ env.RESULT_FILE }}
