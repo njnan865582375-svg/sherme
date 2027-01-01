@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       username:
-        description: 'Target username (英文/数字ID)'
+        description: 'Target username (英文/数字ID，别填中文)'
         required: true
         type: string
       timeout:
@@ -33,9 +33,13 @@ jobs:
           TARGET: ${{ inputs.username }}
           TIMEOUT: ${{ inputs.timeout }}
         run: |
-          set -e
-          rm -f results.txt results.csv
-          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --output results.txt 2>&1 | tee run.log
+          rm -f results.txt run.log
+          sherlock "$TARGET" --print-found --timeout "$TIMEOUT" --txt --output results.txt 2>&1 | tee run.log
+          if [ ! -f results.txt ]; then
+            echo "results.txt 未生成，已用 run.log 兜底"
+            echo "Target: $TARGET" > results.txt
+            cat run.log >> results.txt
+          fi
           echo "--- results.txt ---"
           cat results.txt
           {
@@ -46,7 +50,10 @@ jobs:
           } >> $GITHUB_STEP_SUMMARY
 
       - name: Upload txt
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sherlock-${{ inputs.username }}-txt
-          path: results.txt
+          path: |
+            results.txt
+            run.log
